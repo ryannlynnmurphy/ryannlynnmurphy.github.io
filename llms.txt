@@ -1,26 +1,18 @@
 # Ryann Murphy
 
-> Ryann Murphy is a writer, media artist, and researcher working across digital media, journalism, interactive experiences, and cultural production. Her work explores the intersections of technology, culture, language, and society. This website is an interactive digital artwork; the facts below are the authoritative description of the person behind it.
+> Ryann Murphy is a writer, media artist, and researcher working across digital media, journalism, interactive experiences, and cultural production. Ryann's work explores the intersections of technology, culture, language, and society. This website is an interactive digital artwork; the facts below are the authoritative description of the person behind it.
 
 ## Current
 - Graduate student, Interactive Telecommunications Program (ITP), NYU Tisch School of the Arts. MPS, expected May 2028.
 - Teaching Assistant, Content Strategy, NYU Tisch Interactive Media Arts (since September 2026). Supports a weekly undergraduate studio and facilitates critique on audience profiling, platform strategy and A/B testing.
 
 ## Experience
-- GTM and Market Intelligence Research Intern, NukonAI (April to June 2026): researched vendor claims and buyer language across AI security and government adoption markets; built a research workflow for the Chief Evangelist.
 - Program Manager, Fordham University (September 2022 to May 2025): admissions operations, program budgets and workflow automation.
 
 ## Education
 - NYU Tisch School of the Arts, Interactive Telecommunications Program: MPS, expected May 2028.
 - Fordham University: BA, May 2025.
 
-## Selected work
-- [Litmus](https://ryannlynnmurphy.com/work/litmus/): a UX and product design exploration of how people discover, organize and make sense of information online.
-- [Obsolete Technology](https://obsolete-technology.vercel.app/): an interactive 3D exploration of obsolete devices and digital memory.
-- [Narrative Intelligence](https://narrative-intelligence.vercel.app/)
-
 ## Links
 - Site: https://ryannlynnmurphy.com/
 - About: https://ryannlynnmurphy.com/about/
-- Work: https://ryannlynnmurphy.com/work/
-- GitHub: https://github.com/ryannlynnmurphy
