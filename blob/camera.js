@@ -8,16 +8,18 @@
 //    anisotropic filtering so it can be shown smaller without aliasing;
 //  - no gain, no blur, no colour changes: what the sensor saw is what's drawn.
 
-export async function openCamera() {
+export async function openCamera(low = false) {
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30, max: 60 }, facingMode: 'user' },
+    video: low
+      ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 }, facingMode: 'user' }     // weak machine: 720p
+      : { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30, max: 60 }, facingMode: 'user' },
     audio: false,
   });
   const track = stream.getVideoTracks()[0];
   let st = track.getSettings();
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   const maxFps = caps.frameRate && caps.frameRate.max;
-  if (maxFps && st.frameRate && maxFps > st.frameRate + 1) {
+  if (!low && maxFps && st.frameRate && maxFps > st.frameRate + 1) {
     const keep = { w: st.width, h: st.height, f: st.frameRate };
     try {
       await track.applyConstraints({ width: { ideal: keep.w }, height: { ideal: keep.h }, frameRate: { ideal: maxFps } });

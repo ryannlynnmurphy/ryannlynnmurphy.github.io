@@ -28,6 +28,17 @@ const FIELD = floatTargets
   ? { internal: gl.RGBA16F, format: gl.RGBA, type: gl.HALF_FLOAT, gain: 1 }
   : { internal: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE, gain: 0.16 };   // 8-bit fallback: scale into range
 
+// Weak machines (software rendering, old GPUs, little memory, few cores, no
+// float targets) get a lighter tier: smaller field, fewer particles, 1x pixels,
+// a 720p camera. ?tier=low or ?tier=high forces one. Everyone else can still
+// fall back live (see the end of frame()).
+const dbgInfo = gl.getExtension('WEBGL_debug_renderer_info');
+const rendererName = dbgInfo ? String(gl.getParameter(dbgInfo.UNMASKED_RENDERER_WEBGL)) : '';
+const softGpu = /swiftshader|llvmpipe|software|basic render|mali-4|mali-t[0-7]|powervr sgx|adreno \(tm\) [2-4]\d\d/i.test(rendererName);
+const forced = params.get('tier');
+const LOW = forced === 'low' || (forced !== 'high' &&
+  (softGpu || !floatTargets || (navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2)));
+
 function shader(type, src) {
   const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
   if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) + '\n' + src.split('\n').map((l, i) => `${i + 1}: ${l}`).join('\n'));
@@ -187,7 +198,7 @@ function makeTarget(w, h) {
 function freeTarget(t) { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } }
 
 // ------------------------------------------------------------ state
-const FIELD_SCALE = 0.6;           // field texels per CSS pixel
+const FIELD_SCALE = LOW ? 0.4 : 0.6;   // field texels per CSS pixel
 let W = innerWidth, H = innerHeight, DPR = 1, resScale = 1;
 let T = {};                         // render targets
 let fluid = null;
@@ -222,14 +233,14 @@ function calibrate() {
 
 function resize() {
   W = innerWidth; H = innerHeight;
-  DPR = Math.min(window.devicePixelRatio || 1, 2) * resScale;        // native pixels: no 1.5x cap
+  DPR = Math.min(window.devicePixelRatio || 1, LOW ? 1 : 2) * resScale;   // native pixels on capable machines; 1x on weak ones
   canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
   ['A', 'Tm', 'B1', 'Q1', 'Q2', 'C'].forEach((k) => freeTarget(T[k]));
   const fw = Math.max(8, Math.round(W * FIELD_SCALE)), fh = Math.max(8, Math.round(H * FIELD_SCALE));
   const qw = Math.max(4, fw >> 1), qh = Math.max(4, fh >> 1);
   T = { A: makeTarget(fw, fh), Tm: makeTarget(fw, fh), B1: makeTarget(fw, fh), Q1: makeTarget(qw, qh), Q2: makeTarget(qw, qh), C: makeTarget(fw, fh) };
   if (!fluid) {
-    const N = Math.round(Math.min(1600, Math.max(1000, (W * H) / 720)));
+    const N = LOW ? Math.round(Math.min(700, Math.max(450, (W * H) / 1800))) : Math.round(Math.min(1600, Math.max(1000, (W * H) / 720)));
     fluid = new Fluid(W, H, N, 0.5, (Math.random() * 1e9) | 0);
     if (reduceMotion) fluid.modes.forEach((m) => { m.a *= 0.3; });   // calmer swirl
     posData = new Float32Array(N * 2);
@@ -252,7 +263,7 @@ async function startCamera() {
   if (params.has('nocam')) { camStatus.state = 'off'; return; }
   try {
     cam = params.has('testcam') ? await openTestCamera()
-      : (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? await openCamera() : null);
+      : (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? await openCamera(LOW) : null);
     if (!cam) { camStatus.state = 'unsupported'; return; }
     camTex.attach(cam.video);
     camOn = true; camStatus.state = 'live';
@@ -291,7 +302,13 @@ function blurPass(src, dst, dx, dy) {
 }
 
 const STEP = 1 / 60;
-let last = performance.now(), acc = 0, frameMs = 16, slow = 0;
+let last = performance.now(), acc = 0, frameMs = 16, slow = 0, frameNo = 0;
+const RES_MIN = 0.4;
+let lowCam = LOW, halfRate = false;
+function lowerCamera() {
+  const t = cam && cam.track;
+  if (t && t.applyConstraints) t.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } }).catch(() => {});
+}
 
 function frame(now) {
   requestAnimationFrame(frame);
@@ -302,6 +319,8 @@ function frame(now) {
   let steps = 0;
   while (acc >= STEP && steps < 3) { fluid.step(STEP); acc -= STEP; steps++; }
   if (steps === 3) acc = 0;
+
+  if (halfRate && (frameNo++ & 1)) return;       // struggling machine: skip the drawing on alternate frames
 
   if (camOn) {
     camTex.update();
@@ -365,7 +384,14 @@ function frame(now) {
   // Too slow? Give back some resolution. The camera texture is untouched; this
   // only changes how many pixels the final composite is drawn at.
   // (the first moments are shader compile and camera start-up, not steady state)
-  if (now > 2500 && frameMs > 24) { if (++slow > 90 && resScale > 0.5) { resScale = Math.max(0.5, resScale * 0.82); slow = 0; frameMs = 16; resize(); } } else slow = Math.max(0, slow - 1);
+  if (now > 2500 && frameMs > 24) {
+    if (++slow > 90) {
+      slow = 0; frameMs = 16;
+      if (resScale > RES_MIN) { resScale = Math.max(RES_MIN, resScale * 0.8); resize(); }
+      else if (!lowCam) { lowCam = true; lowerCamera(); }          // pixels are as low as they go: ease the camera next
+      else if (!halfRate) { halfRate = true; }                      // last resort: draw every other frame (the liquid keeps its true speed)
+    }
+  } else slow = Math.max(0, slow - 1);
 }
 
 // ------------------------------------------------------------ go
