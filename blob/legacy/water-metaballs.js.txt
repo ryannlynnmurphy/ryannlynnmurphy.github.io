@@ -1,0 +1,476 @@
+// Liquid-mirror pools.
+// A handful of blobs of mercury-water drift around a black room. Drag them,
+// and they pull toward each other and coagulate into bigger pools. A pool is
+// a mirror: flat in the middle, curved at the rim, reflecting you (if the browser
+// is allowed the camera) or a studio.
+// Four kinds of mirror (silver, gold, pearl, pink) blend when pools merge.
+//
+// Rendering: one WebGL2 fragment shader. Metaball field -> dome height ->
+// normal -> reflection lookup. Physics: tiny JS particle sim in CSS pixels.
+
+const $ = (s) => document.querySelector(s);
+const root = document.documentElement;
+const canvas = $('#water');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+if (!gl) {
+  root.classList.add('no-gl'); // plain links remain
+  throw new Error('WebGL2 unavailable');
+}
+root.classList.add('has-gl');
+
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const MAXB = 32;
+
+// ---------------------------------------------------------------- shader
+const VS = `#version 300 es
+in vec2 a; void main(){ gl_Position = vec4(a, 0., 1.); }`;
+
+const FS = `#version 300 es
+precision highp float;
+out vec4 o;
+uniform vec2 uRes; uniform float uTime, uCam, uRip;
+uniform vec2 uCamK; uniform int uN;
+uniform vec4 uB[${MAXB}];   // x, y, radius (device px, y down)
+uniform vec4 uT[${MAXB}];   // tint rgb, warp
+uniform vec4 uS[${MAXB}];   // squash/stretch: dir.xy, amount
+uniform sampler2D uEnv, uCamTex;
+
+float wgt(float q){ return (1. / (q + .02)) * (1. - smoothstep(4., 9., q)); }
+
+vec2 fr(vec2 p){            // x = field, y = field-weighted radius
+  float F = 0., R = 0.;
+  for (int i = 0; i < ${MAXB}; i++) {
+    if (i >= uN) break;
+    vec2 d = p - uB[i].xy; float r = uB[i].z;
+    { vec2 dr = uS[i].xy; float al = dot(d, dr); d = (d - dr * al) * (1. + uS[i].z) + dr * al / (1. + uS[i].z); }
+    float w = wgt(dot(d, d) / (r * r));
+    F += w; R += w * r;
+  }
+  return vec2(F, R);
+}
+float H(vec2 p){
+  vec2 a = fr(p); float F = max(a.x, 1e-4);
+  return sqrt(max(0., 1. - 1. / F)) * (a.y / F);
+}
+vec3 envAt(vec2 uv, float ca){
+  uv = abs(mod(uv + 1., 2.) - 1.);               // mirrored repeat
+  vec3 e = vec3(texture(uEnv, uv + vec2(ca, 0.)).r, texture(uEnv, uv).g, texture(uEnv, uv - vec2(ca, 0.)).b);
+  if (uCam > 0.001) {
+    vec2 c = (vec2(1. - uv.x, uv.y) - .5) * uCamK + .5;
+    vec3 v = vec3(texture(uCamTex, c + vec2(ca, 0.)).r, texture(uCamTex, c).g, texture(uCamTex, c - vec2(ca, 0.)).b);
+    e = mix(e, v * 1.08, uCam);
+  }
+  return e;
+}
+void main(){
+  vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 sUV = vec2(gl_FragCoord.x / uRes.x, gl_FragCoord.y / uRes.y);
+  vec2 a = fr(p); float F = a.x;
+  float cov = clamp((F - 1.) / max(fwidth(F), 1e-4) + .5, 0., 1.);
+  vec3 col = vec3(.012, .013, .016) * smoothstep(.15, 1., F);       // faint halo around pools
+  if (F > .6) {
+    float e = max(1.5, uRes.y * .0016);
+    vec2 g = vec2(H(p + vec2(e, 0.)) - H(p - vec2(e, 0.)), H(p + vec2(0., e)) - H(p - vec2(0., e))) / (2. * e);
+    vec3 n = normalize(vec3(-g, 1.));
+    float rip = uRip * smoothstep(1., 1.6, F);
+    n.xy += rip * .022 * vec2(sin(p.x * .031 + p.y * .017 + uTime * 1.2), cos(p.y * .037 - p.x * .013 - uTime * .9));
+    n = normalize(n);
+
+    vec4 T = vec4(0.); float W = 0.;
+    for (int i = 0; i < ${MAXB}; i++) {
+      if (i >= uN) break;
+      vec2 d = p - uB[i].xy; float r = uB[i].z;
+    { vec2 dr = uS[i].xy; float al = dot(d, dr); d = (d - dr * al) * (1. + uS[i].z) + dr * al / (1. + uS[i].z); }
+      float w = wgt(dot(d, d) / (r * r));
+      T += w * uT[i]; W += w;
+    }
+    T /= max(W, 1e-4);
+
+    vec3 r = reflect(vec3(0., 0., -1.), n);
+    vec2 uv = sUV + vec2(r.x, -r.y) * T.w * .38;
+    vec3 base = envAt(uv, .0008 + .002 * (1. - n.z));
+    vec3 tint = mix(vec3(1.), T.rgb, .3);
+    float fres = pow(1. - n.z, 3.);
+    vec3 L1 = normalize(vec3(-.4, -.6, .7)), L2 = normalize(vec3(.55, .45, .6));
+    float spec = pow(max(dot(n, L1), 0.), 140.) * .9 + pow(max(dot(n, L2), 0.), 60.) * .18;
+    vec3 c = base * tint * (.85 + .15 * n.z) * 1.25 + fres * .22 * tint + spec;
+    c = c * (2.51 * c + .03) / (c * (2.43 * c + .59) + .14);   // filmic: crisp whites, deep blacks
+    col = mix(col, c, cov);
+  }
+  col += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - .5) / 255.;
+  o = vec4(col, 1.);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+gl.useProgram(prog);
+
+const vbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, 'a');
+gl.enableVertexAttribArray(loc);
+gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+const U = {};
+['uRes', 'uTime', 'uCam', 'uRip', 'uCamK', 'uN', 'uB', 'uT', 'uS', 'uEnv', 'uCamTex']
+  .forEach((n) => { U[n] = gl.getUniformLocation(prog, n); });
+
+function makeTex(unit) {
+  const t = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  return t;
+}
+const envTex = makeTex(0);
+const camTex = makeTex(1);
+gl.uniform1i(U.uEnv, 0);
+gl.uniform1i(U.uCamTex, 1);
+gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+
+// ------------------------------------------------------- reflected room
+// What the pools reflect when the camera is off: a dark studio with soft
+// boxes and a drifting light strip.
+const room = document.createElement('canvas');
+room.width = 2048; room.height = 1024;
+const rg = room.getContext('2d');
+const still = document.createElement('canvas');
+still.width = room.width; still.height = room.height;
+function paintStill() {
+  const g = still.getContext('2d'), W = still.width, H = still.height;
+  const sky = g.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#050608'); sky.addColorStop(.25, '#10131a'); sky.addColorStop(.42, '#343b4a');
+  sky.addColorStop(.485, '#b9c2d3'); sky.addColorStop(.497, '#eef1f7');
+  sky.addColorStop(.5, '#0b0c10'); sky.addColorStop(.62, '#06070a'); sky.addColorStop(.82, '#15121a'); sky.addColorStop(1, '#3a2632');
+  g.fillStyle = sky; g.fillRect(0, 0, W, H);
+  // far skyline, hazed into the horizon glow
+  let x = 0, seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  while (x < W) {
+    const w = W * (.01 + rnd() * .028), h = H * (.01 + rnd() * rnd() * .08);
+    g.fillStyle = 'rgba(22,26,36,.82)';
+    g.fillRect(x, H * .497 - h, w, h);
+    x += w * (.8 + rnd() * .4);
+  }
+  const boxes = (mirror) => {
+    g.save();
+    g.shadowColor = 'rgba(255,255,255,.95)'; g.shadowBlur = 80;
+    g.fillStyle = mirror ? 'rgba(255,255,255,.32)' : '#fff';
+    [[.05, .3, .03, .11], [.38, .24, .03, .11], [.7, .26, .03, .11]].forEach(([u, w, v, h]) => {
+      const y = mirror ? H * (1 - v - h) : H * v;
+      g.fillRect(W * u, y, W * w, H * h);
+    });
+    g.restore();
+  };
+  boxes(false); boxes(true);                         // ceiling softboxes + their floor reflections
+  g.fillStyle = '#fff'; g.fillRect(W * .035, H * .17, W * .17, H * .3);       // big window, left
+  g.fillStyle = '#1d222c';
+  for (let i = 1; i < 4; i++) g.fillRect(W * (.035 + .17 * i / 4) - 5, H * .17, 10, H * .3);
+  g.fillRect(W * .035, H * .32 - 5, W * .17, 10);
+  g.save(); g.shadowColor = '#cfe0ff'; g.shadowBlur = 50;
+  g.fillStyle = '#e6edff'; g.fillRect(W * .6, H * .15, W * .014, H * .33);    // cool strip
+  g.shadowColor = '#ffc890'; g.fillStyle = '#ffdcb8'; g.fillRect(W * .86, H * .13, W * .024, H * .35); // warm strip
+  g.restore();
+  g.save(); g.globalAlpha = .3; g.shadowColor = '#ffc890'; g.shadowBlur = 50;
+  g.fillStyle = '#ffdcb8'; g.fillRect(W * .86, H * .52, W * .024, H * .3);    // floor reflections of the strips
+  g.fillStyle = '#e6edff'; g.fillRect(W * .6, H * .52, W * .014, H * .3);
+  g.restore();
+  const glow = g.createRadialGradient(W * .5, H * .9, 10, W * .5, H * .9, W * .32);
+  glow.addColorStop(0, 'rgba(227,99,151,.6)'); glow.addColorStop(1, 'rgba(227,99,151,0)');
+  g.fillStyle = glow; g.fillRect(0, H * .5, W, H * .5);
+}
+function paintRoom(t) {
+  const W = room.width, H = room.height;
+  rg.drawImage(still, 0, 0);
+  rg.save();
+  rg.shadowColor = 'rgba(255,214,235,.9)'; rg.shadowBlur = 36;
+  rg.fillStyle = 'rgba(255,214,235,.9)';
+  rg.fillRect(W * (.5 + .4 * Math.sin(t * .2)), H * .62, W * .012, H * .3);   // drifting pink strip
+  rg.restore();
+}
+function uploadRoom() {
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, envTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, room);
+}
+
+// ----------------------------------------------------------- webcam (opt-in)
+let video = null, camOn = false, camMix = 0, camK = [1, 1];
+// The browser's own permission prompt is the switch. Allow it and the pools
+// reflect you (video never leaves the device); decline and they reflect the studio.
+if (!location.search.includes('nocam') && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+  navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+    .then((stream) => {
+      video = document.createElement('video');
+      video.muted = true; video.playsInline = true; video.srcObject = stream;
+      video.play().catch(() => {});
+      video.addEventListener('playing', () => { camOn = true; fitCam(); });
+    })
+    .catch(() => {});
+}
+function fitCam() { // object-fit: cover for the video inside the screen
+  if (!video || !video.videoWidth) return;
+  const sa = W / H, va = video.videoWidth / video.videoHeight;
+  camK = sa > va ? [1, va / sa] : [sa / va, 1];
+}
+
+// -------------------------------------------------------------- the pools
+const KINDS = {
+  work:    { tint: [.88, .91, .96], warp: .34 },  // cool silver
+  theatre: { tint: [1.0, .78, .5],  warp: .62 },  // stage-gold funhouse
+  about:   { tint: [.7, .82, 1.0],  warp: .2 },   // truest mirror
+  contact: { tint: [1.0, .5, .74],  warp: .46 },  // pink
+  drop:    { tint: [1, 1, 1],       warp: .3 },
+};
+
+let W = innerWidth, H = innerHeight, DPR = Math.min(devicePixelRatio || 1, 1.5), base = 60;
+let blobs = [];
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+function computeBase() { return clamp(Math.min(W, H) * 0.125, 48, 130); }
+
+function makeBlob(x, y, parts, r) {
+  const b = { x, y, vx: 0, vy: 0, parts, r, rv: 0, rt: 0 };
+  parts.forEach((p) => { p.blob = b; });
+  b.rt = Math.sqrt(parts.reduce((s, p) => s + p.r0 * p.r0, 0));
+  b.r = r ?? b.rt;
+  return b;
+}
+function pour() {
+  base = computeBase();
+  blobs = [];
+  const kinds = ['work', 'theatre', 'about', 'contact'];
+  const ring = Math.min(W, H) * (W > H ? 0.3 : 0.26);
+  kinds.forEach((k, i) => {
+    const t = (i / 4) * Math.PI * 2 + Math.PI / 4;
+    const x = W / 2 + Math.cos(t) * ring * (W > H ? 1.5 : 0.9);
+    const y = H / 2 + Math.sin(t) * ring * (W > H ? 1 : 1.2);
+    blobs.push(makeBlob(x, y, [{ kind: k, r0: base * 1.15 }]));
+  });
+  for (let i = 0; i < 16; i++) {
+    const r0 = base * rand(0.26, 0.46);
+    blobs.push(makeBlob(rand(r0, W - r0), rand(r0, H - r0), [{ kind: 'drop', r0 }]));
+  }
+}
+pour();
+
+function merge(a, b) {
+  const ma = a.rt * a.rt, mb = b.rt * b.rt, m = ma + mb;
+  const parts = a.parts.concat(b.parts);
+  const n = makeBlob((a.x * ma + b.x * mb) / m, (a.y * ma + b.y * mb) / m, parts, Math.max(a.r, b.r));
+  n.vx = (a.vx * ma + b.vx * mb) / m; n.vy = (a.vy * ma + b.vy * mb) / m;
+  n.rv = 40; // a little slosh as the surface closes
+  if (parts.length >= 3) n.shed = rand(0.5, 1.3); // something has to give
+  blobs = blobs.filter((x) => x !== a && x !== b);
+  blobs.push(n);
+  if (grab && (grab.b === a || grab.b === b)) grab.b = n;
+  return n;
+}
+// A pool can only hold so much: as others come in, something falls out.
+function shed(b) {
+  const sorted = [...b.parts].sort((p, q) => p.r0 - q.r0);
+  const cand = sorted.slice(0, Math.max(1, sorted.length - 1)); // never the biggest part
+  const p = cand[Math.floor(Math.random() * Math.min(cand.length, 3))]; // favour the small ones
+  b.parts.splice(b.parts.indexOf(p), 1);
+  b.rt = Math.sqrt(b.parts.reduce((sum, q) => sum + q.r0 * q.r0, 0));
+  b.rv -= 35; // the pool recoils
+  const ang = Math.PI / 2 + rand(-1.3, 1.3), cx = Math.cos(ang), cy = Math.sin(ang); // out of the underside
+  const nb = makeBlob(b.x + cx * b.r * 0.85, b.y + cy * b.r * 0.85, [p], p.r0 * 0.7);
+  const sp = base / 70; nb.vx = b.vx + cx * rand(110, 240) * sp; nb.vy = b.vy + cy * rand(110, 240) * sp;
+  nb.rv = 25; nb.fall = 0.9; // heavy for a moment: it drips
+  b.sid = nb.sid = Math.random(); b.cool = nb.cool = performance.now() / 1000 + 1.3;
+  return nb;
+}
+function split(b) {
+  if (b.parts.length < 2) return;
+  blobs = blobs.filter((x) => x !== b);
+  const n = b.parts.length, a0 = Math.random() * 6.28, sid = Math.random();
+  b.parts.forEach((p, i) => {
+    const t = a0 + (i / n) * 6.28;
+    const nb = makeBlob(b.x + Math.cos(t) * b.rt * 0.5, b.y + Math.sin(t) * b.rt * 0.5, [p], p.r0 * 0.9);
+    nb.vx = b.vx + Math.cos(t) * 300 * (base / 70); nb.vy = b.vy + Math.sin(t) * 300 * (base / 70); nb.rv = 30;
+    nb.sid = sid; nb.cool = performance.now() / 1000 + 1.1; // parted parts ignore each other briefly
+    blobs.push(nb);
+  });
+  if (grab) grab = null;
+}
+
+// -------------------------------------------------------------- pointer
+let grab = null, downInfo = null, lastTap = { t: 0, b: null };
+function pick(x, y) {
+  let best = null, bd = Infinity;
+  for (const b of blobs) {
+    const d = Math.hypot(x - b.x, y - b.y) - b.r;
+    if (d < 10 && d < bd) { bd = d; best = b; }
+  }
+  return best;
+}
+canvas.addEventListener('pointerdown', (e) => {
+  const b = pick(e.clientX, e.clientY);
+  if (!b) return;
+  e.preventDefault();
+  grab = { b, ox: b.x - e.clientX, oy: b.y - e.clientY, tx: b.x, ty: b.y, pid: e.pointerId };
+  downInfo = { x: e.clientX, y: e.clientY, t: performance.now(), moved: false };
+  canvas.classList.add('grabbing');
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!grab) {
+    canvas.style.cursor = pick(e.clientX, e.clientY) ? 'grab' : 'default';
+    return;
+  }
+  grab.tx = e.clientX + grab.ox; grab.ty = e.clientY + grab.oy;
+  if (Math.hypot(e.clientX - downInfo.x, e.clientY - downInfo.y) > 7) downInfo.moved = true;
+});
+function release(e) {
+  if (!grab) return;
+  const b = grab.b;
+  grab = null;
+  canvas.classList.remove('grabbing');
+  const speed = Math.hypot(b.vx, b.vy);
+  if (speed > 700) { b.vx *= 700 / speed; b.vy *= 700 / speed; }
+  if (e.type !== 'pointerup' || downInfo.moved || performance.now() - downInfo.t > 400) return;
+  // a double-tap parts a merged pool
+  const now = performance.now();
+  if (lastTap.b === b && now - lastTap.t < 340 && b.parts.length > 1) {
+    lastTap = { t: 0, b: null };
+    split(b); return;
+  }
+  lastTap = { t: now, b };
+}
+canvas.addEventListener('pointerup', release);
+canvas.addEventListener('pointercancel', release);
+
+// -------------------------------------------------------------- physics
+function step(dt, t) {
+  const A = 380 * (base / 60);
+  const born = [];
+  for (const b of blobs) {
+    if (grab && grab.b === b) {
+      b.vx = (grab.tx - b.x) * 14; b.vy = (grab.ty - b.y) * 14;
+    } else {
+      const k = Math.exp(-1.7 * dt);
+      b.vx = b.vx * k + Math.sin(t * .31 + b.x * .01) * 5 * dt * 60 * 0.06;
+      b.vy = b.vy * k + Math.cos(t * .27 + b.y * .01) * 5 * dt * 60 * 0.06;
+    }
+    if (b.fall > 0) { b.vy += 420 * dt; b.fall -= dt; }
+    if (b.shed !== undefined && b.parts.length >= 3 && !(grab && grab.b === b)) {
+      b.shed -= dt;
+      if (b.shed <= 0) { born.push(shed(b)); b.shed = rand(1.2, 2.8) * (6 / (b.parts.length + 3)); }
+    }
+  }
+  if (born.length) blobs.push(...born);
+  // cohesion: water wants to be together
+  for (let i = 0; i < blobs.length; i++) {
+    for (let j = i + 1; j < blobs.length; j++) {
+      const a = blobs[i], b = blobs[j];
+      const dx = b.x - a.x, dy = b.y - a.y, D = Math.hypot(dx, dy) || 1, R = a.r + b.r;
+      if (a.sid && a.sid === b.sid && t < a.cool) continue;   // just parted
+      if (D < R * 0.78) { merge(a, b); return; }          // restart pass after topology change
+      if (D < R * 1.45) {
+        const s = 1 - D / (R * 1.45), ma = a.rt * a.rt, mb = b.rt * b.rt;
+        const ux = dx / D, uy = dy / D;
+        if (!(grab && grab.b === a)) { a.vx += ux * A * s * dt * (mb / (ma + mb)) * 2; a.vy += uy * A * s * dt * (mb / (ma + mb)) * 2; }
+        if (!(grab && grab.b === b)) { b.vx -= ux * A * s * dt * (ma / (ma + mb)) * 2; b.vy -= uy * A * s * dt * (ma / (ma + mb)) * 2; }
+      }
+    }
+  }
+  for (const b of blobs) {
+    b.x += b.vx * dt; b.y += b.vy * dt;
+    const m = b.rt * 0.8;
+    if (b.x < m) { b.x = m; b.vx = Math.abs(b.vx) * .5; }
+    if (b.x > W - m) { b.x = W - m; b.vx = -Math.abs(b.vx) * .5; }
+    if (b.y < m) { b.y = m; b.vy = Math.abs(b.vy) * .5; }
+    const floor = H - m;
+    if (b.y > floor) { b.y = floor; b.vy = -Math.abs(b.vy) * .5; }
+    // squishy radius: underdamped spring toward the area-conserving size
+    b.rv += (b.rt - b.r) * 70 * dt; b.rv *= Math.exp(-5 * dt); b.r += b.rv * dt;
+  }
+}
+
+// ----------------------------------------------------------------- loop
+function resize() {
+  const ow = W, oh = H, ob = base;
+  W = innerWidth; H = innerHeight; DPR = Math.min(devicePixelRatio || 1, 1.5);
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  base = computeBase();
+  const s = base / ob;
+  for (const b of blobs) {
+    b.x *= W / ow; b.y *= H / oh; b.r *= s; b.rt *= s;
+    b.parts.forEach((p) => { p.r0 *= s; });
+  }
+  root.classList.toggle('portrait', W < H);
+  fitCam();
+}
+addEventListener('resize', resize);
+resize();
+
+const Bdata = new Float32Array(MAXB * 4), Tdata = new Float32Array(MAXB * 4), Sdata = new Float32Array(MAXB * 4);
+let last = performance.now(), roomT = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  const t = now / 1000;
+  const sub = 2;
+  for (let i = 0; i < sub; i++) step(dt / sub, t);
+
+  const n = Math.min(blobs.length, MAXB);
+  for (let i = 0; i < n; i++) {
+    const b = blobs[i];
+    Bdata[i * 4] = b.x * DPR; Bdata[i * 4 + 1] = b.y * DPR; Bdata[i * 4 + 2] = Math.max(b.r, 4) * DPR;
+    const sp = Math.hypot(b.vx, b.vy);
+    b.sk = (b.sk || 0) + (Math.min(sp / 1100, 0.3) - (b.sk || 0)) * Math.min(1, dt * 8);
+    if (sp > 20) {
+      const k = Math.min(1, dt * 10);
+      b.dx = (b.dx ?? 1) + (b.vx / sp - (b.dx ?? 1)) * k; b.dy = (b.dy ?? 0) + (b.vy / sp - (b.dy ?? 0)) * k;
+      const dl = Math.hypot(b.dx, b.dy) || 1; b.dx /= dl; b.dy /= dl;
+    }
+    Sdata[i * 4] = b.dx ?? 1; Sdata[i * 4 + 1] = b.dy ?? 0; Sdata[i * 4 + 2] = reduceMotion ? 0 : b.sk;
+    let wsum = 0, tr = 0, tg = 0, tb = 0, tw = 0;
+    for (const p of b.parts) {
+      const w = p.r0 * p.r0, k = KINDS[p.kind];
+      wsum += w; tr += k.tint[0] * w; tg += k.tint[1] * w; tb += k.tint[2] * w; tw += k.warp * w;
+    }
+    Tdata[i * 4] = tr / wsum; Tdata[i * 4 + 1] = tg / wsum; Tdata[i * 4 + 2] = tb / wsum; Tdata[i * 4 + 3] = tw / wsum;
+  }
+  if (now - roomT > 80) { roomT = now; paintRoom(t); uploadRoom(); }
+  if (camOn && video && video.readyState >= 2) {
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, camTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  }
+  camMix += ((camOn ? 1 : 0) - camMix) * Math.min(1, dt * 4);
+
+  gl.uniform2f(U.uRes, canvas.width, canvas.height);
+  gl.uniform1f(U.uTime, t);
+  gl.uniform1f(U.uCam, camMix);
+  gl.uniform1f(U.uRip, reduceMotion ? 0 : 1);
+  gl.uniform2f(U.uCamK, camK[0], camK[1]);
+  gl.uniform1i(U.uN, n);
+  gl.uniform4fv(U.uB, Bdata);
+  gl.uniform4fv(U.uT, Tdata);
+  gl.uniform4fv(U.uS, Sdata);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+paintStill(); paintRoom(0); uploadRoom();
+requestAnimationFrame(frame);
+
+if (location.search.includes('debug')) window.__pools = { get blobs() { return blobs; }, split, merge, pour };
