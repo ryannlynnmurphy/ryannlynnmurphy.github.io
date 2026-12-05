@@ -43,10 +43,10 @@ const strongGpu = !softGpu && floatTargets && gl.getParameter(gl.MAX_TEXTURE_SIZ
 // low = weak machine · mobile = phone/tablet · standard = default · ultra = strong GPU
 let tier = ['low', 'mobile', 'standard', 'ultra'].includes(forced) ? forced : weak ? 'low' : coarse ? 'mobile' : strongGpu ? 'ultra' : 'standard';
 const CFG = {
-  low:      { field: 0.4, dpr: 1,    nMin: 450,  nMax: 700,  nDiv: 1800, cam: [1280, 720, 24], raise: false, mips: false, fps: 30 },
-  mobile:   { field: 0.4, dpr: 1.25, nMin: 350,  nMax: 600,  nDiv: 2200, cam: [1280, 720, 30], raise: false, mips: false, fps: 60 },   // phones: small field, few particles, 720p, no per-frame mip rebuild
-  standard: { field: 0.6, dpr: 2,    nMin: 1000, nMax: 1600, nDiv: 720,  cam: [3840, 2160, 30], raise: true,  mips: true,  fps: 60 },
-  ultra:    { field: 1.0, dpr: 3,    nMin: 1600, nMax: 2600, nDiv: 480,  cam: [3840, 2160, 30], raise: true,  mips: true,  fps: 60 },
+  low:      { field: 0.4, dpr: 1,    nMin: 450,  nMax: 700,  nDiv: 1800, cam: [1280, 720, 24], raise: false, mips: false, fps: 30, wide: 2, steps: 2 },
+  mobile:   { field: 0.4, dpr: 1,    nMin: 350,  nMax: 600,  nDiv: 2200, cam: [1280, 720, 30], raise: false, mips: false, fps: 60, wide: 2, steps: 2 },   // phones: small field, few particles, 720p, no per-frame mip rebuild
+  standard: { field: 0.6, dpr: 2,    nMin: 1000, nMax: 1600, nDiv: 720,  cam: [3840, 2160, 30], raise: true,  mips: true,  fps: 60, wide: 3, steps: 3 },
+  ultra:    { field: 1.0, dpr: 3,    nMin: 1600, nMax: 2600, nDiv: 480,  cam: [3840, 2160, 30], raise: true,  mips: true,  fps: 60, wide: 3, steps: 3 },
 };
 let cfg = CFG[tier];
 const LOW = tier === 'low';
@@ -110,7 +110,7 @@ uniform sampler2D uBody, uCam, uStudio;
 uniform float uCamOn, uIso, uBump, uRefr, uTexPx, uHD;
 uniform vec2 uCamK, uStK;
 
-vec2 camUV(vec2 uv){ vec2 c = (uv - .5) * uCamK + .5; c.x = 1. - c.x; return clamp(c, .0005, .9995); }   // selfie mirror, cover fit
+vec2 camUV(vec2 uv){ vec2 c = (uv - .5) * uCamK + .5; c.x = 1. - c.x; c.y = 1. - c.y; return clamp(c, .0005, .9995); }   // selfie mirror, cover fit; y flipped here so the video upload needs no flip
 vec2 stUV(vec2 uv){ return clamp((uv - .5) * uStK + .5, .0005, .9995); }
 
 // What is behind the glass. With a camera it is the camera, bit-for-bit. The
@@ -271,7 +271,16 @@ function resize() {
   root.classList.toggle('portrait', W < H);
   fitCover();
 }
-window.addEventListener('resize', resize);
+// Resizes are debounced; on phones the address bar sliding in and out changes the height a little,
+// and rebuilding every render target for that is a visible stutter, so small height-only changes are ignored.
+let resizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (tier !== 'standard' && tier !== 'ultra' && Math.abs(innerWidth - W) < 2 && Math.abs(innerHeight - H) < 0.15 * H) return;
+    resize();
+  }, 120);
+});
 
 // ------------------------------------------------------------ camera
 const camStatus = { state: 'asking', w: 0, h: 0, fps: 0 };
@@ -333,8 +342,8 @@ function frame(now) {
 
   acc += dtReal;
   let steps = 0;
-  while (acc >= STEP && steps < 3) { fluid.step(STEP); acc -= STEP; steps++; }
-  if (steps === 3) acc = 0;
+  while (acc >= STEP && steps < cfg.steps) { fluid.step(STEP); acc -= STEP; steps++; }
+  if (steps === cfg.steps) acc = 0;   // can't keep up: drop the backlog instead of spiralling
 
   if (now - lastDraw < 1000 / cfg.fps - 2) return;                  // cap drawing (120Hz phones would otherwise draw twice as much)
   lastDraw = now;
@@ -366,11 +375,10 @@ function frame(now) {
 
   // 2. blurs: tight (rim detail) and wide (thickness of the pool)
   gl.bindVertexArray(vaoEmpty);
-  const sk = FIELD_SCALE / 0.6, st1 = 3.4 * sk, st2 = 3 * sk;     // keep the same smoothing in screen pixels at every field resolution
+  const sk = FIELD_SCALE / 0.6, st1 = 3.4 * sk, st2 = 3 * sk * Math.sqrt(3 / cfg.wide);   // same smoothing in screen pixels at every field size and pass count
   blurPass(T.A, T.Tm, st1, 0); blurPass(T.Tm, T.B1, 0, st1);
   blurPass(T.B1, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2);
-  blurPass(T.Q2, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2);
-  blurPass(T.Q2, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2);
+  for (let i = 1; i < cfg.wide; i++) { blurPass(T.Q2, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2); }
 
   // 3. height + slope of the whole body, once, at field resolution
   pass(T.C, T.C.w, T.C.h);

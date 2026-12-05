@@ -115,7 +115,7 @@ export class CameraTexture {
     this.fresh = false;
     gl.activeTexture(gl.TEXTURE0 + this.unit);
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);   // no flip: a flipped video upload can force a slow copy path on phones (the shader flips instead)
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.w, this.h, gl.RGBA, gl.UNSIGNED_BYTE, v);
     if (this.mips) gl.generateMipmap(gl.TEXTURE_2D);
     this.frames++;
