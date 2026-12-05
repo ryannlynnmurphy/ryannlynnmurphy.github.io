@@ -8,18 +8,17 @@
 //    anisotropic filtering so it can be shown smaller without aliasing;
 //  - no gain, no blur, no colour changes: what the sensor saw is what's drawn.
 
-export async function openCamera(low = false) {
+export async function openCamera(cfg = { cam: [3840, 2160, 30], raise: true }) {
+  const [cw, ch, cf] = cfg.cam;
   const stream = await navigator.mediaDevices.getUserMedia({
-    video: low
-      ? { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 }, facingMode: 'user' }     // weak machine: 720p
-      : { width: { ideal: 3840 }, height: { ideal: 2160 }, frameRate: { ideal: 30, max: 60 }, facingMode: 'user' },
+    video: { width: { ideal: cw }, height: { ideal: ch }, frameRate: { ideal: cf, max: cfg.raise ? 60 : 30 }, facingMode: 'user' },
     audio: false,
   });
   const track = stream.getVideoTracks()[0];
   let st = track.getSettings();
   const caps = track.getCapabilities ? track.getCapabilities() : {};
   const maxFps = caps.frameRate && caps.frameRate.max;
-  if (!low && maxFps && st.frameRate && maxFps > st.frameRate + 1) {
+  if (cfg.raise && maxFps && st.frameRate && maxFps > st.frameRate + 1) {
     const keep = { w: st.width, h: st.height, f: st.frameRate };
     try {
       await track.applyConstraints({ width: { ideal: keep.w }, height: { ideal: keep.h }, frameRate: { ideal: maxFps } });
@@ -82,6 +81,7 @@ export class CameraTexture {
     this.video = null; this.fresh = false; this.frames = 0; this.fps = 0; this._t0 = performance.now(); this._n = 0;
     this.aniso = gl.getExtension('EXT_texture_filter_anisotropic');
   }
+  mips = true;
   attach(video) {
     this.video = video;
     if (video.requestVideoFrameCallback) {
@@ -96,9 +96,9 @@ export class CameraTexture {
     this.tex = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0 + this.unit);
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
-    const levels = Math.floor(Math.log2(Math.max(w, h))) + 1;
+    const levels = this.mips ? Math.floor(Math.log2(Math.max(w, h))) + 1 : 1;   // weak/phone tiers: no mip chain, nothing to rebuild each frame
     gl.texStorage2D(gl.TEXTURE_2D, levels, gl.RGBA8, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, this.mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -117,7 +117,7 @@ export class CameraTexture {
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.w, this.h, gl.RGBA, gl.UNSIGNED_BYTE, v);
-    gl.generateMipmap(gl.TEXTURE_2D);
+    if (this.mips) gl.generateMipmap(gl.TEXTURE_2D);
     this.frames++;
     return true;
   }

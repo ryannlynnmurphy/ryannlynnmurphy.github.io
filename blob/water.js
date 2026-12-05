@@ -36,8 +36,20 @@ const dbgInfo = gl.getExtension('WEBGL_debug_renderer_info');
 const rendererName = dbgInfo ? String(gl.getParameter(dbgInfo.UNMASKED_RENDERER_WEBGL)) : '';
 const softGpu = /swiftshader|llvmpipe|software|basic render|mali-4|mali-t[0-7]|powervr sgx|adreno \(tm\) [2-4]\d\d/i.test(rendererName);
 const forced = params.get('tier');
-const LOW = forced === 'low' || (forced !== 'high' &&
-  (softGpu || !floatTargets || (navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2)));
+const coarse = matchMedia('(pointer: coarse)').matches || Math.min(innerWidth, innerHeight) < 600;
+const weak = softGpu || !floatTargets || (navigator.deviceMemory && navigator.deviceMemory <= 4) || (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2);
+const strongGpu = !softGpu && floatTargets && gl.getParameter(gl.MAX_TEXTURE_SIZE) >= 16384
+  && /rtx|geforce|radeon rx|radeon pro|quadro|arc a\d|apple m\d/i.test(rendererName) && (navigator.deviceMemory || 8) >= 8;
+// low = weak machine · mobile = phone/tablet · standard = default · ultra = strong GPU
+let tier = ['low', 'mobile', 'standard', 'ultra'].includes(forced) ? forced : weak ? 'low' : coarse ? 'mobile' : strongGpu ? 'ultra' : 'standard';
+const CFG = {
+  low:      { field: 0.4, dpr: 1,    nMin: 450,  nMax: 700,  nDiv: 1800, cam: [1280, 720, 24], raise: false, mips: false, fps: 30 },
+  mobile:   { field: 0.4, dpr: 1.25, nMin: 350,  nMax: 600,  nDiv: 2200, cam: [1280, 720, 30], raise: false, mips: false, fps: 60 },   // phones: small field, few particles, 720p, no per-frame mip rebuild
+  standard: { field: 0.6, dpr: 2,    nMin: 1000, nMax: 1600, nDiv: 720,  cam: [3840, 2160, 30], raise: true,  mips: true,  fps: 60 },
+  ultra:    { field: 1.0, dpr: 3,    nMin: 1600, nMax: 2600, nDiv: 480,  cam: [3840, 2160, 30], raise: true,  mips: true,  fps: 60 },
+};
+let cfg = CFG[tier];
+const LOW = tier === 'low';
 
 function shader(type, src) {
   const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
@@ -95,7 +107,7 @@ precision highp float;
 in vec2 vUv; out vec4 o;
 uniform vec2 uRes;
 uniform sampler2D uBody, uCam, uStudio;
-uniform float uCamOn, uIso, uBump, uRefr, uTexPx;
+uniform float uCamOn, uIso, uBump, uRefr, uTexPx, uHD;
 uniform vec2 uCamK, uStK;
 
 vec2 camUV(vec2 uv){ vec2 c = (uv - .5) * uCamK + .5; c.x = 1. - c.x; return clamp(c, .0005, .9995); }   // selfie mirror, cover fit
@@ -143,7 +155,7 @@ void main(){
   float body_t = u * u * (3. - 2. * u);
   vec2 off = -gu * bevel * (.25 + body_t) * uRefr;               // device px
   vec3 refr = behind(uv + off / uRes, uv);
-  refr *= mix(vec3(1.), vec3(.985, .992, 1.), body_t);           // optical depth: barely there
+  refr *= mix(vec3(1.), mix(vec3(.985, .992, 1.), vec3(.88, .94, 1.), uHD), body_t);   // ultra: visible optical depth           // optical depth: barely there
   refr *= 1. - .22 * smoothstep(.25, .95, slope);                // glass is thicker, so darker, at a grazing rim
 
   // Reflections: a smooth environment (broad light, no pictures), Fresnel, two
@@ -156,12 +168,15 @@ void main(){
   // volume: light from the upper left shades the slopes, so the body reads as a round 3D mass
   float shade = dot(n.xy, normalize(vec2(-.55, .8)));
   refr *= 1. + .32 * shade - .12 * smoothstep(.1, .8, slope);
-  vec3 col = refr * (1. - fr) + env * fr + vec3(spec);
+  // ultra: a second broad highlight, a cool rim light, and a darker inner edge, so the body reads as thick glass
+  spec += uHD * (pow(max(dot(R, normalize(vec3(0., .85, .55))), 0.), 55.) * .16 + pow(max(dot(R, normalize(vec3(-.7, -.2, .6))), 0.), 380.) * .5);
+  refr *= 1. - uHD * .20 * (1. - smoothstep(0., .35, u));
+  vec3 col = refr * (1. - fr) + env * fr + vec3(spec) + uHD * pow(1. - n.z, 3.) * vec3(.10, .14, .18);
 
   col = mix(vec3(0.), col, cov);                                  // black page behind the liquid
   col += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - .5) / 255.;
   o = vec4(col, 1.);
-}`, ['uRes', 'uBody', 'uCam', 'uStudio', 'uCamOn', 'uIso', 'uBump', 'uRefr', 'uTexPx', 'uCamK', 'uStK']);
+}`, ['uRes', 'uBody', 'uCam', 'uStudio', 'uCamOn', 'uIso', 'uBump', 'uRefr', 'uTexPx', 'uCamK', 'uStK', 'uHD']);
 
 // ------------------------------------------------------------ textures
 const UNIT = { studio: 0, cam: 1, F: 2, B1: 3, B2: 4, tmp: 5, body: 6 };
@@ -198,7 +213,7 @@ function makeTarget(w, h) {
 function freeTarget(t) { if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fbo); } }
 
 // ------------------------------------------------------------ state
-const FIELD_SCALE = LOW ? 0.4 : 0.6;   // field texels per CSS pixel
+let FIELD_SCALE = cfg.field;   // field texels per CSS pixel
 let W = innerWidth, H = innerHeight, DPR = 1, resScale = 1;
 let T = {};                         // render targets
 let fluid = null;
@@ -209,6 +224,7 @@ let posData = null;
 
 let cam = null;                     // { track, stream, video }
 const camTex = new CameraTexture(gl, UNIT.cam);
+camTex.mips = cfg.mips;
 let camOn = false;
 let camK = [1, 1], stK = [1, 1], camKFor = 0;
 
@@ -233,14 +249,14 @@ function calibrate() {
 
 function resize() {
   W = innerWidth; H = innerHeight;
-  DPR = Math.min(window.devicePixelRatio || 1, LOW ? 1 : 2) * resScale;   // native pixels on capable machines; 1x on weak ones
+  DPR = Math.min(window.devicePixelRatio || 1, cfg.dpr) * resScale;   // native pixels on capable machines; 1x on weak ones
   canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
   ['A', 'Tm', 'B1', 'Q1', 'Q2', 'C'].forEach((k) => freeTarget(T[k]));
   const fw = Math.max(8, Math.round(W * FIELD_SCALE)), fh = Math.max(8, Math.round(H * FIELD_SCALE));
   const qw = Math.max(4, fw >> 1), qh = Math.max(4, fh >> 1);
   T = { A: makeTarget(fw, fh), Tm: makeTarget(fw, fh), B1: makeTarget(fw, fh), Q1: makeTarget(qw, qh), Q2: makeTarget(qw, qh), C: makeTarget(fw, fh) };
   if (!fluid) {
-    const N = LOW ? Math.round(Math.min(700, Math.max(450, (W * H) / 1800))) : Math.round(Math.min(1600, Math.max(1000, (W * H) / 720)));
+    const N = Math.round(Math.min(cfg.nMax, Math.max(cfg.nMin, (W * H) / cfg.nDiv)));
     fluid = new Fluid(W, H, N, 0.5, (Math.random() * 1e9) | 0);
     if (reduceMotion) fluid.modes.forEach((m) => { m.a *= 0.3; });   // calmer swirl
     posData = new Float32Array(N * 2);
@@ -263,7 +279,7 @@ async function startCamera() {
   if (params.has('nocam')) { camStatus.state = 'off'; return; }
   try {
     cam = params.has('testcam') ? await openTestCamera()
-      : (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? await openCamera(LOW) : null);
+      : (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ? await openCamera(cfg) : null);
     if (!cam) { camStatus.state = 'unsupported'; return; }
     camTex.attach(cam.video);
     camOn = true; camStatus.state = 'live';
@@ -281,7 +297,7 @@ canvas.addEventListener('pointermove', (e) => {
   const vx = (e.clientX - pointer.lx) / dt, vy = (e.clientY - pointer.ly) / dt;
   pointer.lx = e.clientX; pointer.ly = e.clientY; pointer.lt = now;
   if (fluid.grabbed) fluid.drag(e.clientX, e.clientY);
-  else if (e.pointerType === 'mouse' && !reduceMotion) {
+  else if ((e.pointerType === 'mouse' || e.pointerType === 'touch') && !reduceMotion && (e.pointerType === 'mouse' || e.buttons)) {
     const c = (v) => Math.max(-900, Math.min(900, v));
     fluid.wake(e.clientX, e.clientY, c(vx), c(vy), GRAB_R() * 0.8);
   }
@@ -304,7 +320,7 @@ function blurPass(src, dst, dx, dy) {
 const STEP = 1 / 60;
 let last = performance.now(), acc = 0, frameMs = 16, slow = 0, frameNo = 0;
 const RES_MIN = 0.4;
-let lowCam = LOW, halfRate = false;
+let lowCam = LOW || tier === 'mobile', halfRate = false, demoted = false, lastDraw = 0;
 function lowerCamera() {
   const t = cam && cam.track;
   if (t && t.applyConstraints) t.applyConstraints({ width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24 } }).catch(() => {});
@@ -320,6 +336,8 @@ function frame(now) {
   while (acc >= STEP && steps < 3) { fluid.step(STEP); acc -= STEP; steps++; }
   if (steps === 3) acc = 0;
 
+  if (now - lastDraw < 1000 / cfg.fps - 2) return;                  // cap drawing (120Hz phones would otherwise draw twice as much)
+  lastDraw = now;
   if (halfRate && (frameNo++ & 1)) return;       // struggling machine: skip the drawing on alternate frames
 
   if (camOn) {
@@ -348,10 +366,11 @@ function frame(now) {
 
   // 2. blurs: tight (rim detail) and wide (thickness of the pool)
   gl.bindVertexArray(vaoEmpty);
-  blurPass(T.A, T.Tm, 3.4, 0); blurPass(T.Tm, T.B1, 0, 3.4);
-  blurPass(T.B1, T.Q1, 3, 0); blurPass(T.Q1, T.Q2, 0, 3);
-  blurPass(T.Q2, T.Q1, 3, 0); blurPass(T.Q1, T.Q2, 0, 3);
-  blurPass(T.Q2, T.Q1, 3, 0); blurPass(T.Q1, T.Q2, 0, 3);
+  const sk = FIELD_SCALE / 0.6, st1 = 3.4 * sk, st2 = 3 * sk;     // keep the same smoothing in screen pixels at every field resolution
+  blurPass(T.A, T.Tm, st1, 0); blurPass(T.Tm, T.B1, 0, st1);
+  blurPass(T.B1, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2);
+  blurPass(T.Q2, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2);
+  blurPass(T.Q2, T.Q1, st2, 0); blurPass(T.Q1, T.Q2, 0, st2);
 
   // 3. height + slope of the whole body, once, at field resolution
   pass(T.C, T.C.w, T.C.h);
@@ -375,7 +394,8 @@ function frame(now) {
   gl.uniform2f(comp.u.uRes, canvas.width, canvas.height);
   gl.uniform1f(comp.u.uCamOn, camOn && camTex.ready ? 1 : 0);
   gl.uniform1f(comp.u.uIso, 0.5);
-  gl.uniform1f(comp.u.uBump, 42 * DPR);
+  gl.uniform1f(comp.u.uBump, (tier === 'ultra' ? 58 : 42) * DPR);
+  gl.uniform1f(comp.u.uHD, tier === 'ultra' ? 1 : 0);
   gl.uniform1f(comp.u.uRefr, 900 * DPR * DPR);
   gl.uniform2f(comp.u.uCamK, camK[0], camK[1]);
   gl.uniform2f(comp.u.uStK, stK[0], stK[1]);
@@ -385,9 +405,10 @@ function frame(now) {
   // only changes how many pixels the final composite is drawn at.
   // (the first moments are shader compile and camera start-up, not steady state)
   if (now > 2500 && frameMs > 24) {
-    if (++slow > 90) {
+    if (++slow > 40) {
       slow = 0; frameMs = 16;
-      if (resScale > RES_MIN) { resScale = Math.max(RES_MIN, resScale * 0.8); resize(); }
+      if (tier === 'ultra' && !demoted) { demoted = true; tier = 'standard'; cfg = CFG.standard; FIELD_SCALE = cfg.field; resScale = 1; resize(); }   // too heavy: drop to the standard tier
+      else if (resScale > RES_MIN) { resScale = Math.max(RES_MIN, resScale * 0.72); resize(); }
       else if (!lowCam) { lowCam = true; lowerCamera(); }          // pixels are as low as they go: ease the camera next
       else if (!halfRate) { halfRate = true; }                      // last resort: draw every other frame (the liquid keeps its true speed)
     }
@@ -400,5 +421,5 @@ startCamera();
 requestAnimationFrame(frame);
 
 if (params.has('stats') || params.has('debug')) {
-  window.__fx = { get fluid() { return fluid; }, camTex, camStatus, get frameMs() { return frameMs; }, get dpr() { return DPR; }, get cam() { return cam; } };
+  window.__fx = { get fluid() { return fluid; }, camTex, camStatus, get frameMs() { return frameMs; }, get dpr() { return DPR; }, get tier() { return tier; }, get cam() { return cam; } };
 }
